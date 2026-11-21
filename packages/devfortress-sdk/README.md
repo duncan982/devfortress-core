@@ -475,23 +475,6 @@ See the full [SDK Integration Guide](https://github.com/duncan982/devfortress/bl
 
 Billing counts only flagged/scored events, not raw SDK-observed traffic.
 
-## Publishing (maintainers only)
-
-1. Bump the version and run `npm publish` (this repo's `prepublishOnly`
-   script automatically builds and runs `verify:package`'s require-graph
-   check first).
-2. **After** the publish completes, run
-   `npm run smoke-test:published` (or `bash scripts/smoke-test-published.sh [version]`)
-   to install the just-published version fresh from the real npm registry
-   into a scratch directory and confirm it `require()`/`import`s cleanly.
-   This step is manual and intentionally not part of `prepublishOnly` or any
-   build/CI step — it can only run against a version that is already live
-   on the registry, and is not a substitute for verifying workspace-linked
-   consumers separately.
-3. If you also maintain another registry-installed consumer application,
-   bump its pin to the new version and re-run its own smoke test in the
-   same session rather than leaving it on a stale pin.
-
 ## License
 
 BUSL-1.1 © DevFortress (devfortress.net)
