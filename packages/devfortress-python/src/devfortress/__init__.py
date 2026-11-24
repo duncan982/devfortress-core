@@ -138,12 +138,18 @@ from .telemetry import (
     TelemetrySnapshot,
     hourly_period_key,
 )
-from .tier_gate import SubscriptionTier, TierCapabilities, TierGate, TierGateSnapshot
+from .tier_gate import (
+    SubscriptionTier,
+    TierCapabilities,
+    TierGate,
+    TierGateSnapshot,
+    sync_tier_gate_from_license,
+)
 from .tool_call_sequence_validator import ToolCallSequenceValidator, ToolCallValidationResult
 from .unified_audit_trail import UnifiedAuditEntry, UnifiedAuditTrail
 from .webhook import WebhookVerification, verify_webhook_signature
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "DevFortressClient",
@@ -201,6 +207,7 @@ __all__ = [
     "SubscriptionTier",
     "TierCapabilities",
     "TierGateSnapshot",
+    "sync_tier_gate_from_license",  # FINDING-023: live license-check re-sync
     # B7: Agent output exfiltration detection (moved from tier2_gated, TODO 380)
     "AgentOutputExfiltrationDetector",
     "AgentOutput",

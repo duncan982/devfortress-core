@@ -326,4 +326,64 @@ describe('TierGate', () => {
       expect(gate.hasFeature('maxEventsPerDay')).toBe(true);
     });
   });
+
+  // ── updateTier (FINDING-023: live license-check re-sync) ───
+
+  describe('updateTier', () => {
+    it('swaps tier and capabilities to the new tier', () => {
+      const gate = new TierGate('starter');
+      expect(gate.canBlock()).toBe(false);
+
+      gate.updateTier('pro');
+
+      expect(gate.getTier()).toBe('pro');
+      expect(gate.canBlock()).toBe(true);
+      expect(gate.getCapabilities()).toEqual(
+        new TierGate('pro').getCapabilities()
+      );
+    });
+
+    it('is a no-op when the new tier matches the current tier', () => {
+      const gate = new TierGate('pro');
+      gate.recordEvent();
+      gate.recordMonthlyEvent();
+
+      gate.updateTier('pro');
+
+      expect(gate.getTier()).toBe('pro');
+      expect(gate.checkEventLimit().remaining).toBe(
+        gate.getCapabilities().maxEventsPerDay - 1
+      );
+    });
+
+    it('preserves in-flight daily/monthly usage counters across a tier change', () => {
+      const gate = new TierGate('starter');
+      gate.recordEvent();
+      gate.recordEvent();
+      gate.recordMonthlyEvent();
+
+      gate.updateTier('team');
+
+      expect(gate.getTier()).toBe('team');
+      // Team's maxEventsPerDay is 0 (unlimited) so checkEventLimit() no longer
+      // reflects the counter directly, but the monthly counter/quota — which
+      // Team still enforces (100K/mo) — must still show the 1 pre-recorded
+      // event, not a reset-to-zero count.
+      expect(gate.getMonthlyUsage().used).toBe(1);
+    });
+
+    it('can downgrade and then upgrade repeatedly without losing counters', () => {
+      const gate = new TierGate('enterprise');
+      gate.recordMonthlyEvent();
+
+      gate.updateTier('starter');
+      expect(gate.getTier()).toBe('starter');
+      expect(gate.canBlock()).toBe(false);
+
+      gate.updateTier('enterprise');
+      expect(gate.getTier()).toBe('enterprise');
+      expect(gate.canBlock()).toBe(true);
+      expect(gate.getMonthlyUsage().used).toBe(1);
+    });
+  });
 });

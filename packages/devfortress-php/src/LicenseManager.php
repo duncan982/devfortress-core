@@ -39,6 +39,19 @@ use Throwable;
  * self-scheduling background timer. The CV-M1 state machine itself
  * (grace period, consecutive-failure counting, degradation) is unchanged.
  *
+ * FINDING-023 (this port): checkLicense() previously had no way to tell
+ * anyone outside this class that its state had changed, so a TierGate the
+ * host constructed from a static deploy-time tier config value never
+ * learned about a live tier upgrade/downgrade this class had already
+ * discovered. checkLicense() now invokes an optional
+ * `onLicenseStateChange` callback (constructor arg) after EVERY
+ * resolution — success, explicit 402/403 rejection, or a transient
+ * failure — so a host can wire it to TierGate::syncFromLicenseState() and
+ * keep tier-gated behavior (e.g. blocking) in sync with the real
+ * subscription, without the integrating app ever touching its SDK init
+ * config again. See notifyLicenseStateChange() and
+ * TierGate::syncFromLicenseState()/::computeEffectiveTier().
+ *
  * @phpstan-type LicenseState array{valid: bool, tier: string, lastCheckedAt: int, consecutiveFailures: int, degraded: bool, degradationReason: ?string}
  * @phpstan-type ModelState array{lastSyncedAt: int, modelVersion: string, expired: bool}
  */
@@ -70,8 +83,23 @@ final class LicenseManager
     /** @var ModelState */
     private array $modelState;
 
+    /**
+     * Called after EVERY checkLicense() resolution — success, an explicit
+     * 402/403 rejection, or a transient failure/grace-period update — with
+     * the finalized LicenseState. Not typed as `callable` on the property
+     * itself: PHP does not allow `callable` as a property type declaration
+     * (only as a parameter/return type), so this stays untyped with a
+     * phpdoc, same as TelemetryManager's `$snapshotProvider`.
+     *
+     * @var (callable(array<string, mixed>): void)|null
+     */
+    private $onLicenseStateChange = null;
+
     private bool $initialized = false;
 
+    /**
+     * @param (callable(array<string, mixed>): void)|null $onLicenseStateChange FINDING-023's fix: invoked after every checkLicense() resolution with the finalized LicenseState, so a host can re-sync a TierGate (see TierGate::syncFromLicenseState()). A throwing callback is caught and logged at 'warning', never propagated — see notifyLicenseStateChange().
+     */
     public function __construct(
         private readonly string $apiKey,
         private readonly string $endpoint,
@@ -81,6 +109,7 @@ final class LicenseManager
         ?string $integritySecret = null,
         ?LoggerInterface $logger = null,
         ?TransportInterface $transport = null,
+        ?callable $onLicenseStateChange = null,
     ) {
         if ($apiKey === '') {
             throw new InvalidArgumentException('DevFortress\Sdk\LicenseManager: an API key is required');
@@ -92,11 +121,33 @@ final class LicenseManager
         $this->logger = $logger;
         $this->transport = $transport ?? new CurlTransport();
         $this->signer = new RequestSigner($apiKey);
+        $this->onLicenseStateChange = $onLicenseStateChange;
         $this->modelState = [
             'lastSyncedAt' => self::nowMs(),
             'modelVersion' => 'embedded-v1',
             'expired' => false,
         ];
+    }
+
+    /**
+     * Invokes the configured onLicenseStateChange callback, if any,
+     * isolating the caller from a throwing callback the way a
+     * fire-and-forget license check must — a buggy subscriber must never
+     * turn into an uncaught exception out of checkLicense(). Mirrors
+     * license-manager.ts's `notifyLicenseStateChange()`.
+     *
+     * @param LicenseState $state
+     */
+    private function notifyLicenseStateChange(array $state): void
+    {
+        if ($this->onLicenseStateChange === null) {
+            return;
+        }
+        try {
+            ($this->onLicenseStateChange)($state);
+        } catch (Throwable $e) {
+            $this->log('warning', "onLicenseStateChange callback threw: {$e->getMessage()}");
+        }
     }
 
     // ── CV-M1: License Validation ──────────────────────────────
@@ -193,6 +244,12 @@ final class LicenseManager
         } catch (Throwable $e) {
             $this->handleCheckFailure($e->getMessage());
         }
+
+        // FINDING-023: fires after EVERY resolution above — success,
+        // explicit 402/403 rejection, or a transient failure/grace-period
+        // update — so a subscriber (typically TierGate::syncFromLicenseState())
+        // sees every state change, not just successes.
+        $this->notifyLicenseStateChange($this->licenseState);
 
         return $this->licenseState;
     }

@@ -249,3 +249,228 @@ func TestHourlyPeriodKeyFormat(t *testing.T) {
 		t.Fatalf("HourlyPeriodKey(%v) = %q, want %q", ts, got, want)
 	}
 }
+
+// ── FINDING-023: TierGate live sync ─────────────────────────────────────
+//
+// Before this fix, TierGate's effective tier was seeded once at
+// construction from a static config value and never updated again — a
+// customer who upgraded their subscription didn't get upgraded tier-gated
+// behavior until the integrating application also updated its SDK init
+// config, which most never did. These tests wire LicenseManager's
+// OnStateChange hook to SyncTierGateFromLicense, exactly as the doc comment
+// on SyncTierGateFromLicense recommends, and drive it through CheckLicense.
+
+// TestSyncTierGateFromLicense_UpgradesOnSuccessfulCheck covers scenario 1:
+// a live check succeeding overrides/upgrades the static tier.
+func TestSyncTierGateFromLicense_UpgradesOnSuccessfulCheck(t *testing.T) {
+	const staticTier = TierStarter
+	gate := NewTierGate(staticTier, nil)
+
+	transport := &recordingTransport{script: []any{
+		&TransportResponse{StatusCode: 200, Body: []byte(`{"tier":"team"}`)},
+	}}
+	lm, err := NewLicenseManager(LicenseManagerConfig{
+		APIKey:    "test-key-0123456789",
+		Endpoint:  "https://platform.example.com",
+		Transport: transport,
+		OnStateChange: func(state LicenseState) {
+			SyncTierGateFromLicense(gate, staticTier, state)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLicenseManager failed: %v", err)
+	}
+
+	if gate.GetTier() != staticTier {
+		t.Fatalf("expected the gate to start on the static tier, got %v", gate.GetTier())
+	}
+
+	lm.CheckLicense(context.Background())
+
+	if got := gate.GetTier(); got != TierTeam {
+		t.Fatalf("expected a successful check to upgrade the gate to the live tier (team), got %v", got)
+	}
+	if !gate.CanBlock() {
+		t.Fatalf("expected the upgraded (team) tier's capabilities to actually be in effect")
+	}
+}
+
+// TestSyncTierGateFromLicense_TrustsCachedTierDuringGracePeriod covers
+// scenario 2: a transient failure within the staleness window (grace
+// period not yet exceeded) still trusts the cached live tier — no
+// premature fail-closed.
+func TestSyncTierGateFromLicense_TrustsCachedTierDuringGracePeriod(t *testing.T) {
+	const staticTier = TierStarter
+	gate := NewTierGate(staticTier, nil)
+
+	lm, err := NewLicenseManager(LicenseManagerConfig{
+		APIKey:      "test-key-0123456789",
+		Endpoint:    "https://platform.example.com",
+		GracePeriod: time.Hour, // plenty of room; this check's failure won't exceed it
+		Transport:   &recordingTransport{script: []any{&TransportResponse{StatusCode: 200, Body: []byte(`{"tier":"team"}`)}}},
+		OnStateChange: func(state LicenseState) {
+			SyncTierGateFromLicense(gate, staticTier, state)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLicenseManager failed: %v", err)
+	}
+
+	// An initial successful check upgrades the gate to team and establishes
+	// a real LastCheckedAt baseline.
+	lm.CheckLicense(context.Background())
+	if got := gate.GetTier(); got != TierTeam {
+		t.Fatalf("expected the initial check to upgrade the gate to team, got %v", got)
+	}
+
+	// A transient failure immediately after — well within the 1h grace
+	// period — must NOT fail closed to the static tier.
+	lm.transport = &recordingTransport{script: []any{downError()}}
+	state := lm.CheckLicense(context.Background())
+	if state.Degraded {
+		t.Fatalf("expected the state to not be degraded yet (grace period not exceeded), got: %+v", state)
+	}
+
+	if got := gate.GetTier(); got != TierTeam {
+		t.Fatalf("expected the gate to keep trusting the cached live tier (team) during the grace period, got %v", got)
+	}
+}
+
+// TestSyncTierGateFromLicense_FailsClosedAfterGracePeriodExpires covers
+// scenario 3: failures persisting past the staleness/grace-period window
+// fail closed to the static tier.
+func TestSyncTierGateFromLicense_FailsClosedAfterGracePeriodExpires(t *testing.T) {
+	const staticTier = TierStarter
+	gate := NewTierGate(staticTier, nil)
+
+	lm, err := NewLicenseManager(LicenseManagerConfig{
+		APIKey:      "test-key-0123456789",
+		Endpoint:    "https://platform.example.com",
+		GracePeriod: 10 * time.Millisecond,
+		Transport:   &recordingTransport{script: []any{&TransportResponse{StatusCode: 200, Body: []byte(`{"tier":"team"}`)}}},
+		OnStateChange: func(state LicenseState) {
+			SyncTierGateFromLicense(gate, staticTier, state)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLicenseManager failed: %v", err)
+	}
+
+	// An initial successful check upgrades the gate to team.
+	lm.CheckLicense(context.Background())
+	if got := gate.GetTier(); got != TierTeam {
+		t.Fatalf("expected the initial check to upgrade the gate to team, got %v", got)
+	}
+
+	// White-box: there is no injectable clock, so simulate the grace period
+	// having elapsed since the last successful check (same technique as
+	// TestLicenseManagerDegradesAfterGracePeriodAndLogsVisibly).
+	lm.mu.Lock()
+	lm.licenseState.LastCheckedAt = time.Now().Add(-time.Hour).UnixMilli()
+	lm.mu.Unlock()
+	lm.transport = &recordingTransport{script: []any{downError()}}
+
+	state := lm.CheckLicense(context.Background())
+	if !state.Degraded {
+		t.Fatalf("expected the state to degrade once the grace period elapsed, got: %+v", state)
+	}
+
+	if got := gate.GetTier(); got != staticTier {
+		t.Fatalf("expected the gate to fail closed to the static tier (starter) once degraded, got %v", got)
+	}
+	if gate.CanBlock() {
+		t.Fatalf("expected the failed-closed (starter) tier's capabilities to actually be in effect")
+	}
+}
+
+// TestSyncTierGateFromLicense_NeverCheckedUsesStaticTier covers the "no
+// successful check has ever completed yet" branch of the decision rule:
+// LastCheckedAt == 0 must use the static tier even if a stray OnStateChange
+// fires with some other Tier value already set on the state.
+func TestSyncTierGateFromLicense_NeverCheckedUsesStaticTier(t *testing.T) {
+	const staticTier = TierPro
+	gate := NewTierGate(staticTier, nil)
+
+	changed := SyncTierGateFromLicense(gate, staticTier, LicenseState{
+		Valid:         false,
+		Tier:          TierEnterprise, // should be ignored: never checked
+		LastCheckedAt: 0,
+		Degraded:      false,
+	})
+	if changed {
+		t.Fatalf("expected no change: the gate was already on the static tier")
+	}
+	if got := gate.GetTier(); got != staticTier {
+		t.Fatalf("expected an unchecked state to leave the gate on the static tier, got %v", got)
+	}
+}
+
+// TestLicenseManagerOnStateChangeNoRegressionToDegradedBookkeeping covers
+// scenario 4: registering an OnStateChange hook (even one that panics) must
+// not change LicenseManager's own pre-existing grace-period/degraded
+// bookkeeping, and a panicking hook must never propagate out of
+// CheckLicense.
+func TestLicenseManagerOnStateChangeNoRegressionToDegradedBookkeeping(t *testing.T) {
+	logger := &recordingLogger{}
+	var calls int
+	lm, err := NewLicenseManager(LicenseManagerConfig{
+		APIKey:      "test-key-0123456789",
+		Endpoint:    "https://platform.example.com",
+		GracePeriod: 10 * time.Millisecond,
+		Transport:   okTransport(),
+		Logger:      logger,
+		OnStateChange: func(LicenseState) {
+			calls++
+			panic("boom: a misbehaving subscriber")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLicenseManager failed: %v", err)
+	}
+
+	// This must not panic despite the OnStateChange hook panicking above.
+	state := lm.CheckLicense(context.Background())
+	if !state.Valid || state.Degraded {
+		t.Fatalf("expected a clean initial check despite the panicking hook, got: %+v", state)
+	}
+	if calls != 1 {
+		t.Fatalf("expected the OnStateChange hook to be called exactly once, got %d", calls)
+	}
+
+	// Same grace-period-expiry bookkeeping as
+	// TestLicenseManagerDegradesAfterGracePeriodAndLogsVisibly, unchanged by
+	// the presence of a (panicking) hook.
+	lm.mu.Lock()
+	lm.licenseState.LastCheckedAt = time.Now().Add(-time.Hour).UnixMilli()
+	lm.mu.Unlock()
+	lm.transport = &recordingTransport{script: []any{downError()}}
+
+	state = lm.CheckLicense(context.Background())
+	if !state.Degraded {
+		t.Fatalf("expected the SDK to still degrade to monitor-only after the grace period elapsed, got: %+v", state)
+	}
+	if state.DegradationReason == "" {
+		t.Fatalf("expected a degradation reason to still be recorded")
+	}
+	if calls != 2 {
+		t.Fatalf("expected the OnStateChange hook to be called again on the second resolution, got %d", calls)
+	}
+	if !lm.CanPerformAction(LicenseActionObserve) {
+		t.Fatalf("expected observe to remain allowed even while degraded")
+	}
+	if lm.CanPerformAction(LicenseActionBlock) {
+		t.Fatalf("expected blocking to be disallowed while degraded")
+	}
+
+	// The panic itself must be logged as a warning, not silently swallowed.
+	found := false
+	for _, line := range logger.lines {
+		if strings.HasPrefix(line, "warn ") && strings.Contains(line, "OnStateChange callback panicked") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected a visible warn-level log line for the panicking hook, got: %v", logger.lines)
+	}
+}

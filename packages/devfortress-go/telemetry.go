@@ -61,6 +61,15 @@ type TelemetrySnapshot struct {
 // (closed-loop mode, tier, integrity hash, ...) not tracked by
 // TelemetryManager itself. A nil return, or a panicking provider, is
 // treated as "no enrichment" — it never reaches the host application.
+//
+// FINDING-023: this callback is invoked fresh on every heartbeat (see
+// sendHeartbeat), so a provider that reads Tier from TierGate.GetTier()
+// (e.g. `func() TelemetrySnapshot { return TelemetrySnapshot{Tier:
+// gate.GetTier(), ...} }`) already reports the live, currently-effective
+// tier at report time — never a value captured once when the provider
+// closure was built. There is nothing to fix here beyond documenting the
+// requirement: wire the provider to read through TierGate, not to a tier
+// variable captured at SDK construction.
 type TelemetrySnapshotProvider func() TelemetrySnapshot
 
 // TelemetryDiagnostics is TelemetryManager's own-state snapshot, for

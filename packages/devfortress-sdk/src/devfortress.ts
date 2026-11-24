@@ -182,6 +182,11 @@ export class DevFortressCore {
   private circuitBreaker: PlatformCircuitBreaker | null = null;
   private auditTrail: UnifiedAuditTrail;
   protected tierGate: TierGate;
+  // The deploy-time `config.tier` value (default 'starter'). TierGate is
+  // re-pointed at the live license-check tier once a check succeeds (see
+  // syncTierGateFromLicense); this stays fixed so there's always a
+  // least-privilege value to fail closed to once the live result goes stale.
+  private readonly staticTier: SubscriptionTier;
   // Option B (2026-08-27): buffers non-billed aggregate telemetry for clean
   // traffic. Only instantiated for modes that ever call observeExternal().
   private rollupBuffer: TelemetryRollupBuffer | null = null;
@@ -253,6 +258,7 @@ export class DevFortressCore {
 
     // ── Tier gating ──
     const tier = (config.tier || 'starter') as SubscriptionTier;
+    this.staticTier = tier;
     this.tierGate = new TierGate(tier, {
       hybridAddonEnabled: config.hybridAddonEnabled,
     });
@@ -405,6 +411,7 @@ export class DevFortressCore {
         checkIntervalMs: config.license?.checkIntervalMs,
         gracePeriodMs: config.license?.gracePeriodMs,
         debug: this.debug,
+        onLicenseStateChange: state => this.syncTierGateFromLicense(state),
       });
       // Fire-and-forget — init runs background periodic check
       this.licenseManager.init().catch((err: Error) => {
@@ -425,7 +432,7 @@ export class DevFortressCore {
         blockCount: 0, // populated by recordBlock()
         rateLimitCount: 0,
         clMode: this.mode,
-        tier,
+        tier: this.tierGate.getTier(),
         sdkVersion: SDK_VERSION,
         modelExpired: this.licenseManager?.isModelExpired() ?? false,
         licenseDegraded: this.licenseManager?.isDegraded() ?? false,
@@ -456,6 +463,43 @@ export class DevFortressCore {
   /** Get the tier gate for capability checks. */
   getTierGate(): TierGate {
     return this.tierGate;
+  }
+
+  /**
+   * Re-syncs TierGate's effective tier from a LicenseManager state update
+   * (wired as LicenseManager's `onLicenseStateChange` hook — fires after
+   * every check, success or failure).
+   *
+   * - Never successfully checked yet (`lastCheckedAt === 0`): trust the
+   *   deploy-time static tier — there is no live result yet to trust.
+   * - `state.degraded` (grace period exceeded since the last successful
+   *   check, or an explicit 402/403 rejection): fail closed to the static
+   *   tier rather than keep granting whatever was last cached indefinitely.
+   * - Otherwise: a successful check has landed within the grace-period
+   *   staleness window — trust `state.tier`, upgrade or downgrade.
+   *
+   * Does not touch `this.mode` or re-provision the internal/hybrid engine —
+   * those are fixed at construction from the ORIGINAL effective mode, and a
+   * live tier change here only affects capability checks (canBlock,
+   * validateBlockAction, ICL tier, quotas, etc.), not which engine instances
+   * exist. A tier upgrade that would newly require internal/hybrid mode, or
+   * a downgrade away from a mode already in use, is out of scope for this
+   * fix — see FINDING-023's follow-up note.
+   */
+  private syncTierGateFromLicense(state: Readonly<LicenseState>): void {
+    const effectiveTier: SubscriptionTier =
+      state.lastCheckedAt === 0 || state.degraded
+        ? this.staticTier
+        : (state.tier as SubscriptionTier);
+
+    if (effectiveTier === this.tierGate.getTier()) return;
+
+    this.log(
+      'info',
+      `TierGate re-synced from license check: ${this.tierGate.getTier()} -> ${effectiveTier}` +
+        (state.degraded ? ' (license state degraded — failing closed)' : '')
+    );
+    this.tierGate.updateTier(effectiveTier);
   }
 
   /** Get the internal engine (null if mode is external). */

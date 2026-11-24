@@ -318,6 +318,25 @@ func (g *TierGate) GetTier() SubscriptionTier {
 	return g.tier
 }
 
+// UpdateTier re-points this gate at a different tier's capability matrix,
+// in place, WITHOUT resetting any in-flight usage counters — daily/monthly
+// event counts and their reset-boundary timestamps carry over unchanged;
+// only tier and capabilities are replaced. A no-op if newTier already
+// equals the current tier.
+//
+// This is what lets a TierGate be re-synced from a live license-check
+// result (FINDING-023; see SyncTierGateFromLicense in license_manager.go)
+// instead of staying pinned forever to the tier it was constructed with.
+func (g *TierGate) UpdateTier(newTier SubscriptionTier) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if newTier == g.tier {
+		return
+	}
+	g.tier = newTier
+	g.capabilities = tierCapabilities[newTier] // zero value if newTier is unknown
+}
+
 // ValidateBlockAction validates a blocking action against tier
 // permissions. allowed is false only when the tier cannot block at all;
 // reason explains why when allowed is false.

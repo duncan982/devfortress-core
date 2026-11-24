@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@code packages/devfortress-go/client.go}.
  */
 public final class Client implements AutoCloseable {
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
     public static final String DEFAULT_ENDPOINT = "https://www.devfortress.net/api/events/ingest";
     public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(15);
     public static final int DEFAULT_RETRIES = 3;

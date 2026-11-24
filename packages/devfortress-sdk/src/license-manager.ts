@@ -56,6 +56,14 @@ export interface LicenseManagerConfig {
   debug?: boolean;
   /** Custom fetch function (for testing) */
   fetchFn?: typeof fetch;
+  /**
+   * Called after every `checkLicense()` resolves — success, explicit
+   * rejection (402/403), or a transient-failure/grace-period update — with
+   * the finalized `licenseState`. The SDK uses this to keep `TierGate`
+   * synced to the live-validated tier; never throws on the caller's behalf
+   * (errors inside this callback are caught and logged, not propagated).
+   */
+  onLicenseStateChange?: (state: Readonly<LicenseState>) => void;
 }
 
 // ── Constants ────────────────────────────────────────────────
@@ -81,6 +89,7 @@ export class LicenseManager {
   > & {
     integritySecret: string | null;
     fetchFn: typeof fetch;
+    onLicenseStateChange: ((state: Readonly<LicenseState>) => void) | null;
   };
 
   private licenseState: LicenseState = {
@@ -110,7 +119,22 @@ export class LicenseManager {
       integritySecret: config.integritySecret ?? null,
       debug: config.debug ?? false,
       fetchFn: config.fetchFn ?? globalThis.fetch,
+      onLicenseStateChange: config.onLicenseStateChange ?? null,
     };
+  }
+
+  /** Invokes the configured onLicenseStateChange hook, if any, isolating the
+   * caller from a throwing callback the way a fire-and-forget license check
+   * must — a buggy subscriber must never turn into an unhandled rejection
+   * out of checkLicense(). */
+  private notifyLicenseStateChange(): void {
+    if (!this.config.onLicenseStateChange) return;
+    try {
+      this.config.onLicenseStateChange(this.getLicenseState());
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Unknown error';
+      this.log('warn', `onLicenseStateChange callback threw: ${msg}`);
+    }
   }
 
   // ── CV-M1: License Validation ──────────────────────────────
@@ -215,6 +239,7 @@ export class LicenseManager {
       this.handleCheckFailure(msg);
     }
 
+    this.notifyLicenseStateChange();
     return this.licenseState;
   }
 

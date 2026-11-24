@@ -32,6 +32,24 @@ module DevFortress
   # check_interval_seconds is given and positive (mirrors Client's own
   # opt-in flush_interval convention) — #check_license is always callable
   # directly, which is what the test suite uses.
+  #
+  # FINDING-023: on_license_state_change: (if given) is invoked after every
+  # #check_license resolution with the finalized license_state — see
+  # TierGate#sync_from_license_state, which this callback is designed to
+  # drive. Unlike Node's DevFortressCore, this Ruby port has no single
+  # orchestrator class that constructs both a LicenseManager and a TierGate
+  # together (confirmed: Client never references either) — wiring
+  # LicenseManager's on_license_state_change to a TierGate's
+  # #sync_from_license_state is left to whichever code constructs both
+  # instances (today, that's the integrating application):
+  #
+  #   tier_gate = DevFortress::TierGate.new(static_tier)
+  #   license_manager = DevFortress::LicenseManager.new(
+  #     api_key: api_key, endpoint: endpoint,
+  #     on_license_state_change: ->(state) {
+  #       tier_gate.sync_from_license_state(state, static_tier: static_tier)
+  #     }
+  #   )
   class LicenseManager
     DEFAULT_CHECK_INTERVAL_SECONDS = 24 * 60 * 60       # 24 hours
     DEFAULT_GRACE_PERIOD_SECONDS = 72 * 60 * 60         # 72 hours
@@ -62,7 +80,8 @@ module DevFortress
       integrity_secret: nil,
       debug: false,
       timeout: DEFAULT_TIMEOUT_SECONDS,
-      transport: nil
+      transport: nil,
+      on_license_state_change: nil
     )
       @api_key = api_key
       @endpoint = endpoint
@@ -74,6 +93,12 @@ module DevFortress
       @debug = debug
       @timeout = timeout
       @transport = transport || Transport.new
+      # FINDING-023: invoked (with the finalized LicenseState) after EVERY
+      # #check_license resolution — success, explicit 402/403 rejection, or
+      # a transient failure — so a caller (typically TierGate, via
+      # TierGate#sync_from_license_state) can keep itself in sync with the
+      # live-validated tier. See #notify_license_state_change.
+      @on_license_state_change = on_license_state_change
 
       @mutex = Mutex.new
       @license_state = LicenseState.new(
@@ -148,6 +173,7 @@ module DevFortress
         handle_check_failure(e.message)
       end
 
+      notify_license_state_change
       license_state
     end
 
@@ -236,6 +262,20 @@ module DevFortress
     end
 
     private
+
+    # FINDING-023: fires @on_license_state_change (if any) with the
+    # finalized license_state. A raising callback must never propagate out
+    # of #check_license — #check_license is fire-and-forget by design (see
+    # the periodic background thread and the class comment above), so a
+    # buggy subscriber is rescued and logged as a warning instead, exactly
+    # like every other failure mode this class already handles quietly.
+    def notify_license_state_change
+      return unless @on_license_state_change
+
+      @on_license_state_change.call(license_state)
+    rescue StandardError => e
+      log(:warn, "on_license_state_change callback raised: #{e.message}")
+    end
 
     def periodic_check
       loop do

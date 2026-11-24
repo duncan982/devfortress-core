@@ -155,8 +155,13 @@ public final class TierGate {
                                     long snapshotTimestamp) {
     }
 
-    private final SubscriptionTier tier;
-    private final TierCapabilities capabilities;
+    // Not final — re-pointed in place by updateTier() (FINDING-023). Both
+    // fields are only ever read/written while holding this instance's
+    // monitor (every accessor below that touches either one is
+    // `synchronized`), so a reader never observes a torn tier/capabilities
+    // pairing from an in-flight updateTier() call.
+    private SubscriptionTier tier;
+    private TierCapabilities capabilities;
     private final boolean hybridAddonEnabled;
     private long dailyEventCount = 0;
     private long dailyResetTime;
@@ -180,7 +185,7 @@ public final class TierGate {
      * requested mode against tier permissions. A null {@code requestedMode}
      * returns the tier's default.
      */
-    public CLMode getEffectiveMode(CLMode requestedMode) {
+    public synchronized CLMode getEffectiveMode(CLMode requestedMode) {
         if (requestedMode == null) {
             return capabilities.defaultMode();
         }
@@ -199,7 +204,7 @@ public final class TierGate {
     }
 
     /** Check if blocking is allowed for this tier. */
-    public boolean canBlock() {
+    public synchronized boolean canBlock() {
         return capabilities.canBlock();
     }
 
@@ -225,7 +230,7 @@ public final class TierGate {
     }
 
     /** Check if a specific feature is available for this tier. */
-    public boolean hasFeature(Feature feature) {
+    public synchronized boolean hasFeature(Feature feature) {
         return switch (feature) {
             case CAN_OBSERVE -> capabilities.canObserve();
             case CAN_BLOCK -> capabilities.canBlock();
@@ -249,20 +254,98 @@ public final class TierGate {
     }
 
     /** Get full capabilities for this tier. */
-    public TierCapabilities getCapabilities() {
+    public synchronized TierCapabilities getCapabilities() {
         return capabilities;
     }
 
     /** Get the current tier. */
-    public SubscriptionTier getTier() {
+    public synchronized SubscriptionTier getTier() {
         return tier;
+    }
+
+    /**
+     * Re-point this gate at a different tier's capability matrix, in place.
+     *
+     * <p>Used by a host application to re-sync this gate from a live
+     * license-check result (see {@link #syncFromLicense}) without losing
+     * in-flight usage counters — daily/monthly event counts and their reset
+     * boundaries carry over unchanged; only {@code tier} and {@code
+     * capabilities} are replaced. A no-op if {@code newTier} already equals
+     * the current tier. Mirrors Node's {@code TierGate#updateTier}
+     * (FINDING-023).
+     */
+    public synchronized void updateTier(SubscriptionTier newTier) {
+        if (newTier == this.tier) {
+            return;
+        }
+        this.tier = newTier;
+        this.capabilities = TIER_CAPABILITIES.get(newTier);
+    }
+
+    /**
+     * Compute the effective tier from a license check's resolved state and
+     * apply it via {@link #updateTier} (a no-op if unchanged). Mirrors
+     * Node's {@code DevFortress#syncTierGateFromLicense} (FINDING-023) —
+     * ported here as an instance method of {@code TierGate} itself, rather
+     * than onto a dedicated SDK "main" class, because this Java port has no
+     * single class that already owns both a {@code TierGate} and a {@code
+     * LicenseManager} instance together; the integrating application wires
+     * this as {@code LicenseManager}'s {@code onLicenseStateChange}
+     * callback, e.g.:
+     * <pre>{@code
+     * LicenseManager.builder(apiKey, endpoint)
+     *     .onLicenseStateChange(state -> tierGate.syncFromLicense(
+     *         state.lastCheckedAt(), state.degraded(),
+     *         state.tier().wireValue(), staticTier))
+     *     .build();
+     * }</pre>
+     *
+     * <p>Takes the license state's fields as primitives rather than a
+     * {@code LicenseManager.LicenseState} parameter, deliberately — see this
+     * class's own javadoc on the decoupled-by-string-value relationship with
+     * {@link LicenseManager} (neither file imports the other's tier type).
+     *
+     * <ul>
+     *   <li>No successful check has ever completed yet
+     *       ({@code lastCheckedAt == 0}): trust {@code staticTier} — there is
+     *       no live result yet to trust.</li>
+     *   <li>{@code degraded} (grace period exceeded since the last
+     *       successful check, or an explicit 402/403 rejection): fail closed
+     *       to {@code staticTier} rather than keep granting whatever was
+     *       last cached indefinitely.</li>
+     *   <li>Otherwise: a successful check has landed within the
+     *       grace-period staleness window — trust {@code liveTierWireValue},
+     *       upgrade or downgrade.</li>
+     * </ul>
+     *
+     * <p>Out of scope, deliberately: this does not re-resolve the SDK's
+     * closed-loop mode (external/internal/hybrid) or re-provision any
+     * internal/hybrid engine instance on a live tier change — those stay
+     * fixed from construction. A tier upgrade that would newly need
+     * internal/hybrid mode won't get it without a restart; that is a known,
+     * accepted limitation of this fix, not a bug to also solve here.
+     *
+     * @param lastCheckedAt the license state's {@code lastCheckedAt}
+     *     (epoch millis); zero/unset means no successful check has ever
+     *     completed.
+     * @param degraded the license state's {@code degraded} flag.
+     * @param liveTierWireValue the license state's {@code tier}, as a wire
+     *     string (e.g. {@code LicenseManager.Tier#wireValue()}); ignored
+     *     unless a check has succeeded and the state is not degraded.
+     * @param staticTier the deploy-time static tier to fail closed to.
+     */
+    public void syncFromLicense(long lastCheckedAt, boolean degraded, String liveTierWireValue, SubscriptionTier staticTier) {
+        SubscriptionTier effectiveTier = (lastCheckedAt == 0 || degraded)
+                ? staticTier
+                : SubscriptionTier.fromWire(liveTierWireValue);
+        updateTier(effectiveTier);
     }
 
     /**
      * Validate a blocking action against tier permissions. Returns an error
      * message if not allowed, {@code null} if allowed.
      */
-    public String validateBlockAction(String action) {
+    public synchronized String validateBlockAction(String action) {
         if (!capabilities.canBlock()) {
             return "Blocking is not available on the " + tier.wireValue()
                     + " tier. Upgrade to Pro or Enterprise to enable blocking.";
@@ -280,7 +363,7 @@ public final class TierGate {
      * Validate a mode selection against tier permissions. Returns an error
      * message if not allowed, {@code null} if allowed.
      */
-    public String validateMode(CLMode mode) {
+    public synchronized String validateMode(CLMode mode) {
         if (!capabilities.allowedModes().contains(mode)) {
             return "The '" + mode.wireValue() + "' mode is not available on the " + tier.wireValue()
                     + " tier. Allowed modes: "
@@ -314,22 +397,22 @@ public final class TierGate {
      * 0: no ICL (monitor-only). 1: Tier 1 deterministic rules only.
      * 2: Tier 1 + Tier 2 ML scoring. 3: all tiers + air-gap + custom rules.
      */
-    public int getMaxICLTier() {
+    public synchronized int getMaxICLTier() {
         return capabilities.iclMaxTier();
     }
 
     /** Check if a specific ICL tier (1, 2, or 3) is available. */
-    public boolean isICLTierAvailable(int iclTier) {
+    public synchronized boolean isICLTierAvailable(int iclTier) {
         return capabilities.iclMaxTier() >= iclTier;
     }
 
     /** Check if air-gap mode is available. */
-    public boolean isAirGapEnabled() {
+    public synchronized boolean isAirGapEnabled() {
         return capabilities.airGapEnabled();
     }
 
     /** Check if custom ICL rules can be configured. */
-    public boolean canConfigureCustomRules() {
+    public synchronized boolean canConfigureCustomRules() {
         return capabilities.customRulesEnabled();
     }
 
@@ -367,17 +450,17 @@ public final class TierGate {
     // ── CV-S4/S5/S6: Platform Feature Checks ────────────────────
 
     /** Check if platform alert channels are available. CV-S4: ICL mode can only log to console/filesystem. */
-    public boolean hasPlatformAlerts() {
+    public synchronized boolean hasPlatformAlerts() {
         return capabilities.platformAlerts();
     }
 
     /** Check if shared state across instances is available. CV-S5: ICL maintains per-instance state only. */
-    public boolean hasSharedState() {
+    public synchronized boolean hasSharedState() {
         return capabilities.sharedState();
     }
 
     /** Check if compliance evidence generation is available. CV-S6: ICL provides raw logs but no compliance formatting. */
-    public boolean hasComplianceEvidence() {
+    public synchronized boolean hasComplianceEvidence() {
         return capabilities.complianceEvidence();
     }
 

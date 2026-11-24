@@ -30,7 +30,7 @@ public sealed record ObserveResult(bool Flagged, string EventId, double Confiden
 /// </remarks>
 public sealed class Client : IAsyncDisposable, IDisposable
 {
-    public const string Version = "0.1.0";
+    public const string Version = "0.2.0";
     public const string DefaultEndpoint = "https://www.devfortress.net/api/events/ingest";
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(15);
     public const int DefaultRetries = 3;

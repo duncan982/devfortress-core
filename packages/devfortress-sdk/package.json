@@ -1,6 +1,6 @@
 {
   "name": "devfortress-sdk",
-  "version": "4.11.2",
+  "version": "4.12.0",
   "description": "Closed-loop credential isolation SDK — protects API credentials and AI agent identities from exposure and misuse.",
   "main": "dist/index.js",
   "browser": "dist/browser.js",

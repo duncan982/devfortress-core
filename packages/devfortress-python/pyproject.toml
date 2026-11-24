@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "devfortress-sdk"
-version = "0.3.0"
+version = "0.4.0"
 description = "DevFortress event reporting client for Python (external mode): request signing, classification, webhook verification, credential isolation, and agent-behavior monitoring for Flask and FastAPI applications."
 readme = "README.md"
 requires-python = ">=3.9"

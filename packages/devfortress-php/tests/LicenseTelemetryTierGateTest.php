@@ -271,6 +271,179 @@ final class LicenseTelemetryTierGateTest extends TestCase
         new TierGate('ultra-plus');
     }
 
+    public function testUpdateTierPreservesInFlightUsageCountersAndIsNoOpWhenUnchanged(): void
+    {
+        $gate = new TierGate('starter');
+        $gate->recordEvent();
+        $gate->recordMonthlyEvent();
+        $gate->recordMonthlyEvent();
+
+        // No-op: same tier, counters untouched.
+        $gate->updateTier('starter');
+        self::assertSame('starter', $gate->getTier());
+        self::assertSame(1, $gate->toSnapshot()['dailyEventCount']);
+        self::assertSame(2, $gate->toSnapshot()['monthlyEventCount']);
+
+        // Re-pointed to a different tier's capability matrix...
+        $gate->updateTier('enterprise');
+        self::assertSame('enterprise', $gate->getTier());
+        self::assertTrue($gate->canConfigureCustomRules());
+        // ...but in-flight usage counters carry over unchanged.
+        $snapshot = $gate->toSnapshot();
+        self::assertSame(1, $snapshot['dailyEventCount']);
+        self::assertSame(2, $snapshot['monthlyEventCount']);
+
+        // An unrecognized tier (e.g. a license-check response value this
+        // SDK version doesn't know about yet) is ignored, not corrupting
+        // state or throwing.
+        $gate->updateTier('ultra-plus');
+        self::assertSame('enterprise', $gate->getTier());
+    }
+
+    // ── FINDING-023: TierGate <-> LicenseManager live tier sync ────
+
+    public function testSyncFromLicenseStateUpgradesStaticTierAfterSuccessfulCheck(): void
+    {
+        $gate = new TierGate('starter'); // deploy-time static tier
+        $transport = new RecordingTransport([
+            new TransportResponse(200, json_encode(['tier' => 'enterprise'], JSON_THROW_ON_ERROR)),
+        ]);
+        $manager = new LicenseManager(
+            'vx_live_test_key',
+            'http://platform.test',
+            transport: $transport,
+            onLicenseStateChange: static fn (array $state) => $gate->syncFromLicenseState($state, 'starter'),
+        );
+
+        $manager->checkLicense();
+
+        // A successful live check overrides/upgrades the static tier, even
+        // though the gate was constructed with 'starter'.
+        self::assertSame('enterprise', $gate->getTier());
+        self::assertTrue($gate->canConfigureCustomRules());
+    }
+
+    public function testSyncFromLicenseStateKeepsCachedLiveTierDuringGracePeriodOnTransientFailure(): void
+    {
+        $gate = new TierGate('starter');
+        $transport = new RecordingTransport([
+            new TransportResponse(200, json_encode(['tier' => 'team'], JSON_THROW_ON_ERROR)),
+            RecordingTransport::down(),
+        ]);
+        // Default 72h grace period — a single transient failure immediately
+        // after a success is nowhere near it expiring.
+        $manager = new LicenseManager(
+            'vx_live_test_key',
+            'http://platform.test',
+            transport: $transport,
+            onLicenseStateChange: static fn (array $state) => $gate->syncFromLicenseState($state, 'starter'),
+        );
+
+        $manager->checkLicense(); // success -> live tier 'team'
+        self::assertSame('team', $gate->getTier());
+
+        $state = $manager->checkLicense(); // transient failure, still within grace
+        self::assertFalse($state['degraded']);
+        self::assertSame(
+            'team',
+            $gate->getTier(),
+            'a transient failure within the grace period must still trust the cached live tier, not fail closed prematurely',
+        );
+    }
+
+    public function testSyncFromLicenseStateFailsClosedToStaticTierOnceDegraded(): void
+    {
+        $gate = new TierGate('starter');
+        $transport = new RecordingTransport([
+            new TransportResponse(200, json_encode(['tier' => 'enterprise'], JSON_THROW_ON_ERROR)),
+            RecordingTransport::down(),
+        ]);
+        // gracePeriodMs: 0 — the very next failure after a success is
+        // immediately past the grace boundary, exercising the same
+        // degrade-after-grace-expiry branch a real 72h window eventually
+        // reaches, without the test needing to fast-forward wall-clock time.
+        $manager = new LicenseManager(
+            'vx_live_test_key',
+            'http://platform.test',
+            gracePeriodMs: 0,
+            transport: $transport,
+            onLicenseStateChange: static fn (array $state) => $gate->syncFromLicenseState($state, 'starter'),
+        );
+
+        $manager->checkLicense(); // success -> live tier 'enterprise'
+        self::assertSame('enterprise', $gate->getTier());
+
+        $state = $manager->checkLicense(); // failure past grace -> degraded
+        self::assertTrue($state['degraded']);
+        self::assertSame(
+            'starter',
+            $gate->getTier(),
+            'once degraded, the gate must fail closed to the deploy-time static tier, not keep the stale cached tier',
+        );
+    }
+
+    public function testLicenseStateDegradedBookkeepingUnaffectedByOnLicenseStateChangeCallback(): void
+    {
+        /** @var list<array<string, mixed>> $received */
+        $received = [];
+        $transport = new RecordingTransport([
+            new TransportResponse(200, json_encode(['tier' => 'pro'], JSON_THROW_ON_ERROR)),
+            RecordingTransport::down(),
+        ]);
+        $manager = new LicenseManager(
+            'vx_live_test_key',
+            'http://platform.test',
+            gracePeriodMs: 0,
+            transport: $transport,
+            onLicenseStateChange: function (array $state) use (&$received): void {
+                $received[] = $state;
+            },
+        );
+
+        $first = $manager->checkLicense();
+        $second = $manager->checkLicense();
+
+        // Pre-existing CV-M1 bookkeeping is unchanged by adding the
+        // callback: `valid` only moves on an explicit 402/403 rejection (not
+        // on a transient failure), degraded flips once grace is exceeded,
+        // and consecutiveFailures increments.
+        self::assertTrue($first['valid']);
+        self::assertFalse($first['degraded']);
+        self::assertTrue($second['valid']);
+        self::assertTrue($second['degraded']);
+        self::assertSame(1, $second['consecutiveFailures']);
+
+        // The callback fired once per resolution, with the exact finalized
+        // state checkLicense() returned for that call.
+        self::assertCount(2, $received);
+        self::assertSame($first, $received[0]);
+        self::assertSame($second, $received[1]);
+    }
+
+    public function testOnLicenseStateChangeThrowingCallbackIsCaughtAndLoggedNotPropagated(): void
+    {
+        $logger = new CapturingLogger();
+        $transport = RecordingTransport::ok();
+        $manager = new LicenseManager(
+            'vx_live_test_key',
+            'http://platform.test',
+            logger: $logger,
+            transport: $transport,
+            onLicenseStateChange: static function (array $state): void {
+                throw new \RuntimeException('subscriber bug');
+            },
+        );
+
+        // Must not throw out of checkLicense() despite the throwing callback.
+        $state = $manager->checkLicense();
+        self::assertTrue($state['valid']);
+
+        self::assertTrue(
+            $logger->hasRecordContaining('warning', 'onLicenseStateChange callback threw'),
+            'a throwing onLicenseStateChange callback must be caught and logged, never propagated',
+        );
+    }
+
     // ── AgentOutputExfiltrationDetector (B7) — presence/visibility ──
 
     public function testAgentOutputExfiltrationDetectorIsPublicAndDetectsCredentialLeak(): void

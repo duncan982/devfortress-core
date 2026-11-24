@@ -102,4 +102,39 @@ class TierGateTest {
         assertNotNull(gate.validateBlockAction("block_ip"));
         assertFalse(gate.hasComplianceEvidence());
     }
+
+    /**
+     * FINDING-023: {@code updateTier} re-points the gate at a new tier's
+     * capability matrix in place, carrying daily/monthly usage counters over
+     * unchanged — it must not act like constructing a fresh {@link
+     * TierGate}, which would reset them to zero.
+     */
+    @Test
+    void updateTierSwapsCapabilitiesInPlaceWithoutResettingUsageCounters() {
+        TierGate gate = new TierGate(TierGate.SubscriptionTier.STARTER);
+        gate.recordEvent();
+        gate.recordEvent();
+        gate.recordMonthlyEvent();
+
+        gate.updateTier(TierGate.SubscriptionTier.PRO);
+
+        assertEquals(TierGate.SubscriptionTier.PRO, gate.getTier());
+        assertTrue(gate.canBlock(), "Pro's capabilities must now be in effect (Starter alone cannot block)");
+        assertEquals(100_000 - 2, gate.checkEventLimit().remaining(), "daily count must carry over, not reset to 0");
+        assertEquals(75_000 - 1, gate.checkMonthlyQuota().remaining(), "monthly count must carry over, not reset to 0");
+    }
+
+    @Test
+    void updateTierIsANoOpWhenTheTierIsUnchanged() {
+        TierGate gate = new TierGate(TierGate.SubscriptionTier.TEAM);
+        gate.recordEvent();
+
+        gate.updateTier(TierGate.SubscriptionTier.TEAM);
+
+        assertEquals(TierGate.SubscriptionTier.TEAM, gate.getTier());
+        // Unlimited daily quota at Team either way, but the no-op path must
+        // not have touched the counter (observable via a tier that does cap it).
+        gate.updateTier(TierGate.SubscriptionTier.STARTER);
+        assertEquals(10_000 - 1, gate.checkEventLimit().remaining());
+    }
 }

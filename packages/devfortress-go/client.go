@@ -13,7 +13,7 @@ import (
 )
 
 // Version is this SDK's version.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // Defaults, matching the Node, Python and PHP SDKs.
 const (

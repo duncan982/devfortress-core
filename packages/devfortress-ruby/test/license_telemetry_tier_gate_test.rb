@@ -158,4 +158,152 @@ class LicenseTelemetryTierGateTest < Minitest::Test
     assert_equal 1, first["errorCount"]
     assert_equal 30, first["latencySumMs"]
   end
+
+  # ── FINDING-023: TierGate#update_tier ────────────────────────
+
+  def test_update_tier_is_noop_for_same_tier_and_preserves_counters
+    gate = DevFortress::TierGate.new("starter")
+    5.times { gate.record_event }
+
+    gate.update_tier("starter") # same tier -> no-op
+    assert_equal "starter", gate.tier
+    assert_equal 10_000 - 5, gate.check_event_limit[:remaining]
+
+    gate.update_tier("pro") # different tier -> capabilities swap, counters untouched
+    assert_equal "pro", gate.tier
+    assert gate.can_block?
+    assert_equal 100_000 - 5, gate.check_event_limit[:remaining],
+                 "daily_event_count must carry over across a live tier change, not reset"
+  end
+
+  def test_update_tier_raises_on_unknown_tier_and_leaves_gate_unchanged
+    gate = DevFortress::TierGate.new("starter")
+    assert_raises(ArgumentError) { gate.update_tier("not-a-real-tier") }
+    assert_equal "starter", gate.tier
+  end
+
+  # ── FINDING-023: LicenseManager#on_license_state_change callback ─────
+
+  def test_on_license_state_change_fires_after_successful_check
+    seen = []
+    transport = ScriptedTransport.new([
+      DevFortress::TransportResponse.new(status_code: 200, body: JSON.generate({ "tier" => "team" })),
+    ])
+    manager = DevFortress::LicenseManager.new(
+      api_key: "df_test_key", endpoint: "https://example.test", transport: transport,
+      on_license_state_change: ->(state) { seen << state }
+    )
+
+    manager.check_license
+
+    assert_equal 1, seen.length
+    assert seen.first.valid
+    assert_equal "team", seen.first.tier
+  end
+
+  def test_on_license_state_change_callback_raising_is_rescued_and_logged_not_raised
+    transport = ScriptedTransport.new([
+      DevFortress::TransportResponse.new(status_code: 200, body: JSON.generate({ "tier" => "pro" })),
+    ])
+    manager = DevFortress::LicenseManager.new(
+      api_key: "df_test_key", endpoint: "https://example.test", transport: transport,
+      on_license_state_change: ->(_state) { raise "boom from a buggy subscriber" }
+    )
+
+    out, err = capture_io { manager.check_license }
+
+    assert_match(/on_license_state_change callback raised: boom from a buggy subscriber/, out + err)
+    # check_license itself must complete normally despite the callback blowing up.
+    assert_equal "pro", manager.license_state.tier
+  end
+
+  # ── FINDING-023: TierGate#sync_from_license_state (the four required scenarios) ──
+
+  # Scenario 1: a live check succeeding overrides/upgrades the static tier.
+  def test_sync_from_license_state_upgrades_tier_on_successful_check
+    gate = DevFortress::TierGate.new("starter")
+    transport = ScriptedTransport.new([
+      DevFortress::TransportResponse.new(status_code: 200, body: JSON.generate({ "tier" => "team" })),
+    ])
+    manager = DevFortress::LicenseManager.new(
+      api_key: "df_test_key", endpoint: "https://example.test", transport: transport,
+      on_license_state_change: ->(state) { gate.sync_from_license_state(state, static_tier: "starter") }
+    )
+
+    refute gate.can_block?, "starter must not be able to block before the live check lands"
+
+    manager.check_license
+
+    assert_equal "team", gate.tier
+    assert gate.can_block?, "the live-validated upgrade must take effect without a restart"
+  end
+
+  # Scenario 2: a transient failure within the staleness window still
+  # trusts the cached live tier — no premature fail-closed.
+  def test_sync_from_license_state_trusts_cached_tier_during_grace_period_on_transient_failure
+    gate = DevFortress::TierGate.new("starter")
+    transport = ScriptedTransport.new([
+      DevFortress::TransportResponse.new(status_code: 200, body: JSON.generate({ "tier" => "enterprise" })),
+      StandardError.new("transient network blip"),
+    ])
+    manager = DevFortress::LicenseManager.new(
+      api_key: "df_test_key", endpoint: "https://example.test", grace_period_seconds: 3600, transport: transport,
+      on_license_state_change: ->(state) { gate.sync_from_license_state(state, static_tier: "starter") }
+    )
+
+    manager.check_license # success -> upgrades to enterprise
+    assert_equal "enterprise", gate.tier
+
+    capture_io { manager.check_license } # fails, but well within the 1h grace period
+    refute manager.degraded?
+    assert_equal "enterprise", gate.tier,
+                 "a transient failure inside the grace period must not fail closed prematurely"
+  end
+
+  # Scenario 3: failures persisting past the staleness/grace-period window
+  # fail closed to the static tier.
+  def test_sync_from_license_state_fails_closed_to_static_tier_once_degraded
+    gate = DevFortress::TierGate.new("starter")
+    transport = ScriptedTransport.new([
+      DevFortress::TransportResponse.new(status_code: 200, body: JSON.generate({ "tier" => "enterprise" })),
+      StandardError.new("platform unreachable"),
+    ])
+    manager = DevFortress::LicenseManager.new(
+      api_key: "df_test_key", endpoint: "https://example.test", grace_period_seconds: 0, transport: transport,
+      on_license_state_change: ->(state) { gate.sync_from_license_state(state, static_tier: "starter") }
+    )
+
+    manager.check_license # success -> upgrades to enterprise
+    assert_equal "enterprise", gate.tier
+
+    capture_io { manager.check_license } # fails, zero-length grace period -> degrades immediately
+    assert manager.degraded?
+    assert_equal "starter", gate.tier,
+                 "once degraded, the gate must fail CLOSED to the deploy-time static tier, not keep the stale cached tier"
+  end
+
+  # Scenario 4: no regression to the pre-existing grace-period/degraded
+  # bookkeeping itself.
+  def test_degraded_bookkeeping_is_unaffected_by_the_new_callback
+    calls = []
+    transport = ScriptedTransport.new([StandardError.new("platform returned 404")])
+    manager = DevFortress::LicenseManager.new(
+      api_key: "df_test_key", endpoint: "https://example.test", grace_period_seconds: 0, transport: transport,
+      on_license_state_change: ->(state) { calls << state }
+    )
+
+    out, err = capture_io { manager.check_license }
+
+    state = manager.license_state
+    assert state.degraded
+    assert_equal 1, state.consecutive_failures
+    assert_match(/degraded to monitor-only mode/, state.degradation_reason)
+    assert_match(/License check failed for/, out + err)
+
+    # The callback must observe exactly the same finalized bookkeeping —
+    # adding the hook must not itself change existing degraded-flag behavior.
+    assert_equal 1, calls.length
+    assert calls.first.degraded
+    assert_equal 1, calls.first.consecutive_failures
+  end
 end

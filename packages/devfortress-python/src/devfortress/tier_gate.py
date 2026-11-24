@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Dict, List, Literal, Optional
 
-from .license_manager import SubscriptionTier
+from .license_manager import LicenseState, SubscriptionTier
 
 CLMode = Literal["external", "internal", "hybrid"]
 ICLTier = Literal[0, 1, 2, 3]
@@ -37,6 +37,7 @@ __all__ = [
     "TierCapabilities",
     "TierGateSnapshot",
     "TierGate",
+    "sync_tier_gate_from_license",
 ]
 
 
@@ -311,6 +312,21 @@ class TierGate:
         """The current tier name."""
         return self.tier
 
+    def update_tier(self, new_tier: SubscriptionTier) -> None:
+        """Re-point this gate at a different tier's capability matrix, in place.
+
+        Used to re-sync ``TierGate`` from a live license-check result (see
+        ``sync_tier_gate_from_license`` below) without losing in-flight
+        usage counters — daily/monthly event counts and their reset-boundary
+        timestamps carry over unchanged; only ``tier`` and ``capabilities``
+        are replaced. A no-op if ``new_tier`` already equals the current
+        tier (FINDING-023).
+        """
+        if new_tier == self.tier:
+            return
+        self.tier = new_tier
+        self.capabilities = replace(_TIER_CAPABILITIES[new_tier])
+
     def validate_block_action(self, action: str) -> Optional[str]:
         """Validate a blocking action against tier permissions.
         Returns an error message if not allowed, or ``None`` if allowed.
@@ -454,3 +470,60 @@ class TierGate:
             gate._monthly_reset_time = snapshot.monthly_reset_time
 
         return gate
+
+
+# ── FINDING-023: live license-check re-sync ─────────────────
+#
+# Unlike the Node SDK (`DevFortressCore`) and several of the other language
+# ports, this package has no single orchestrating "main class" that
+# constructs both a `TierGate` and a `LicenseManager` together — see
+# `client.py`'s `DevFortressClient` (external-mode event client only, never
+# touches tier gating) and the standalone-component pattern documented in
+# `tests/test_license_manager.py`. `sync_tier_gate_from_license` is
+# therefore a public, standalone helper rather than a private method on an
+# SDK core class — whatever code constructs both components (the
+# integrating application today, or a future orchestrator) wires it as
+# `LicenseManager`'s `on_license_state_change` callback, e.g.::
+#
+#     gate = TierGate(static_tier)
+#     license_manager = LicenseManager(
+#         api_key, endpoint,
+#         on_license_state_change=lambda state: sync_tier_gate_from_license(
+#             gate, static_tier, state
+#         ),
+#     )
+#
+# Behaviorally this is the same algorithm as Node's private
+# `syncTierGateFromLicense` method on `DevFortressCore`.
+def sync_tier_gate_from_license(
+    gate: TierGate, static_tier: SubscriptionTier, state: LicenseState
+) -> None:
+    """Re-sync ``gate``'s effective tier from a finalized ``LicenseState``.
+
+    - No successful check has EVER completed yet (``state.last_checked_at
+      == 0``): trust the deploy-time ``static_tier`` — there is no live
+      signal yet to trust.
+    - ``state.degraded`` (the grace period has elapsed since the last
+      successful check, or the platform explicitly rejected the license
+      with 402/403): fail CLOSED to ``static_tier`` rather than keep
+      granting a possibly-stale cached tier indefinitely.
+    - Otherwise (a check has succeeded and the state is not degraded):
+      trust the live-validated ``state.tier``, whether it is an upgrade or
+      a downgrade from ``static_tier``.
+
+    A no-op (via ``TierGate.update_tier``) if the computed effective tier
+    already matches ``gate``'s current tier.
+
+    OUT OF SCOPE (matches every other language port of this fix): this
+    never re-resolves the SDK's closed-loop mode (external/internal/
+    hybrid) and never re-provisions any internal/hybrid engine instance —
+    those stay fixed from construction. A tier upgrade that would newly
+    require internal/hybrid mode will not get it without a restart; that
+    is a known, accepted limitation of this fix, not a bug it also solves.
+    """
+    effective_tier: SubscriptionTier = (
+        static_tier if (state.last_checked_at == 0 or state.degraded) else state.tier
+    )
+    if effective_tier == gate.get_tier():
+        return
+    gate.update_tier(effective_tier)

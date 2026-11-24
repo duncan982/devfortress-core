@@ -30,7 +30,7 @@ use Throwable;
  */
 final class Client
 {
-    public const VERSION = '0.1.0';
+    public const VERSION = '0.2.0';
     public const DEFAULT_ENDPOINT = 'https://www.devfortress.net/api/events/ingest';
     public const DEFAULT_TIMEOUT = 15.0;
     public const DEFAULT_RETRIES = 3;

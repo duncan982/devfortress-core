@@ -63,6 +63,14 @@ module DevFortress
     # (#call) returning a Hash with symbol keys (:cl_mode, :tier,
     # :sdk_version, :model_expired, :license_degraded, :integrity_hash)
     # used to enrich each heartbeat with live SDK state.
+    #
+    # FINDING-023: #send_heartbeat calls @snapshot_provider.call fresh on
+    # every send (see below) rather than once here, so :tier is only
+    # actually live if the callable itself reads it live — e.g.
+    # `-> { { tier: tier_gate.tier, ... } }`, never a tier string captured
+    # once at construction/start time and closed over. Mirrors
+    # devfortress.ts's heartbeat snapshot closure, which reads
+    # `this.tierGate.getTier()` on each call for the same reason.
     def start(snapshot_provider: nil)
       return if @heartbeat_thread
 

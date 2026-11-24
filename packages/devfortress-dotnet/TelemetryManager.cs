@@ -88,6 +88,18 @@ public sealed class TelemetryManager : IDisposable
     /// no-op). <paramref name="snapshotProvider"/> optionally enriches each heartbeat with live
     /// state (closed-loop mode, tier, etc).
     /// </summary>
+    /// <remarks>
+    /// FINDING-023 audit note: <paramref name="snapshotProvider"/> is invoked fresh inside
+    /// <see cref="SendHeartbeatAsync"/> on every beat (see below), not once here at
+    /// <see cref="Start"/> time — so a caller that wires <c>Tier: tierGate.GetTier().ToWireString()</c>
+    /// into the provider already reports the live tier at report time, the same fix Node's
+    /// telemetry.ts needed to apply explicitly. There is nothing to change in this file for
+    /// FINDING-023; this note exists so a reconciliation pass across the language ports doesn't
+    /// re-flag it. The one way this port's design could still regress into Node's original bug
+    /// is a caller capturing <c>tierGate.GetTier()</c> into a local BEFORE building the lambda
+    /// (closing over the stale value instead of the live gate) — callers should close over the
+    /// <see cref="TierGate"/> instance itself, not a tier value read once in advance.
+    /// </remarks>
     public void Start(Func<TelemetrySnapshotOverrides>? snapshotProvider = null)
     {
         if (_heartbeatTimer is not null) return; // Already started

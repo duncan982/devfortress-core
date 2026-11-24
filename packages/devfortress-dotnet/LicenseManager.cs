@@ -65,6 +65,11 @@ public sealed class LicenseManager : IDisposable
     private readonly ITransport _transport;
     private readonly bool _ownsTransport;
     private readonly IDevFortressLogger? _logger;
+    // FINDING-023: invoked after EVERY check resolution (success, explicit 402/403 rejection,
+    // or a transient failure) with the finalized LicenseState — mirrors license-manager.ts's
+    // `onLicenseStateChange` config hook, which a caller (e.g. TierGateLicenseSync) uses to
+    // keep a TierGate's effective tier following the live, server-confirmed tier.
+    private readonly Action<LicenseState>? _onLicenseStateChange;
 
     private readonly object _stateLock = new();
     private bool _valid;
@@ -83,7 +88,8 @@ public sealed class LicenseManager : IDisposable
 
     public LicenseManager(string apiKey, string endpoint, long? checkIntervalMs = null, long? gracePeriodMs = null,
         long? modelExpiryMs = null, string? integritySecret = null, bool debug = false,
-        ITransport? transport = null, IDevFortressLogger? logger = null)
+        ITransport? transport = null, IDevFortressLogger? logger = null,
+        Action<LicenseState>? onLicenseStateChange = null)
     {
         if (string.IsNullOrEmpty(apiKey))
         {
@@ -100,6 +106,27 @@ public sealed class LicenseManager : IDisposable
         _transport = transport ?? new HttpTransport();
         _ownsTransport = transport is null;
         _logger = logger;
+        _onLicenseStateChange = onLicenseStateChange;
+    }
+
+    /// <summary>
+    /// Invokes the configured <c>onLicenseStateChange</c> hook, if any, isolating the caller
+    /// from a throwing callback the way a fire-and-forget license check must — a buggy
+    /// subscriber must never turn into an unhandled exception out of
+    /// <see cref="CheckLicenseAsync"/>. Mirrors license-manager.ts's
+    /// <c>notifyLicenseStateChange()</c>.
+    /// </summary>
+    private void NotifyLicenseStateChange()
+    {
+        if (_onLicenseStateChange is null) return;
+        try
+        {
+            _onLicenseStateChange(GetLicenseState());
+        }
+        catch (Exception error)
+        {
+            Log("warn", $"onLicenseStateChange callback threw: {error.Message}");
+        }
     }
 
     // ── CV-M1: License Validation ──────────────────────────────
@@ -242,6 +269,9 @@ public sealed class LicenseManager : IDisposable
             HandleCheckFailure(error.Message);
         }
 
+        // FINDING-023: fires after EVERY resolution above — success, explicit 402/403
+        // rejection, or a transient failure — exactly once, after state has settled.
+        NotifyLicenseStateChange();
         return GetLicenseState();
     }
 

@@ -532,6 +532,12 @@ model RefundRequest {
 
   @@index([subscriptionId])
   @@index([status])
+  // Also enforced at the DB level: at most one PENDING_APPROVAL row per
+  // subscriptionId, via a partial unique index
+  // (RefundRequest_subscriptionId_pending_unique,
+  // migrations/20261120153710_add_refund_request_pending_unique_index).
+  // Not expressible here — Prisma's schema DSL has no WHERE-clause support
+  // for @@unique — so this comment is the only trace of it in this file.
 }
 
 model SyncState {

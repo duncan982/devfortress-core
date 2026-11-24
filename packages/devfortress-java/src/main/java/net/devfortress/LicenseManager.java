@@ -10,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -33,6 +34,12 @@ import javax.crypto.spec.SecretKeySpec;
  * {@link Logger}, matching {@link Client}'s own logging convention) and,
  * past the grace period, flips {@link LicenseState#degraded} so callers can
  * observe degradation rather than fail silently.
+ *
+ * <p>FINDING-023: a host application can register an {@code
+ * onLicenseStateChange} callback (see {@link Builder#onLicenseStateChange})
+ * to keep a {@link TierGate} synced to the live-validated tier after every
+ * check resolution, instead of leaving it pinned to whatever static tier was
+ * supplied at construction. See {@link TierGate#syncFromLicense}.
  */
 public final class LicenseManager implements AutoCloseable {
     private static final long DEFAULT_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000; // 24h
@@ -91,6 +98,7 @@ public final class LicenseManager implements AutoCloseable {
         private boolean debug;
         private Transport transport;
         private Logger logger;
+        private Consumer<LicenseState> onLicenseStateChange;
 
         private Builder(String apiKey, String endpoint) {
             this.apiKey = apiKey;
@@ -133,6 +141,21 @@ public final class LicenseManager implements AutoCloseable {
             return this;
         }
 
+        /**
+         * Registers a callback invoked after every {@link
+         * LicenseManager#checkLicense} resolution — success, an explicit
+         * 402/403 rejection, or a transient failure — with the finalized
+         * {@link LicenseState}. A host application uses this to keep a
+         * {@link TierGate} synced to the live-validated tier (see {@link
+         * TierGate#syncFromLicense}); a throwing callback is caught and
+         * logged, never propagated out of a fire-and-forget check
+         * (FINDING-023).
+         */
+        public Builder onLicenseStateChange(Consumer<LicenseState> onLicenseStateChange) {
+            this.onLicenseStateChange = onLicenseStateChange;
+            return this;
+        }
+
         public LicenseManager build() {
             return new LicenseManager(this);
         }
@@ -152,6 +175,7 @@ public final class LicenseManager implements AutoCloseable {
     private final Transport transport;
     private final Logger logger;
     private final Signer signer;
+    private final Consumer<LicenseState> onLicenseStateChange;
 
     private volatile LicenseState licenseState = new LicenseState(false, Tier.STARTER, 0, 0, false, null);
     private volatile ModelState modelState = new ModelState(System.currentTimeMillis(), "embedded-v1", false);
@@ -174,6 +198,7 @@ public final class LicenseManager implements AutoCloseable {
         this.transport = b.transport == null ? new HttpTransport() : b.transport;
         this.logger = b.logger;
         this.signer = new Signer(b.apiKey);
+        this.onLicenseStateChange = b.onLicenseStateChange;
     }
 
     // ── CV-M1: License Validation ──────────────────────────────
@@ -207,6 +232,18 @@ public final class LicenseManager implements AutoCloseable {
      * consecutive failures and degrades after the grace period.
      */
     public LicenseState checkLicense() {
+        try {
+            return doCheckLicense();
+        } finally {
+            // Invoked after every resolution path below — success, explicit
+            // 402/403 rejection, or transient failure — exactly once per
+            // call, regardless of which `return` inside doCheckLicense()
+            // was taken (FINDING-023).
+            notifyLicenseStateChange();
+        }
+    }
+
+    private LicenseState doCheckLicense() {
         try {
             String url = endpoint + "/api/sdk/license-check";
             String requestTarget = Signer.requestTargetFromUrl(url);
@@ -273,6 +310,24 @@ public final class LicenseManager implements AutoCloseable {
             log("debug", String.format(java.util.Locale.ROOT,
                     "License check failed (%s), %d consecutive failures, %dh grace remaining",
                     reason, failures, Math.round((gracePeriodMs - timeSinceLastSuccess) / 3600000.0)));
+        }
+    }
+
+    /**
+     * Invokes the configured {@code onLicenseStateChange} callback, if any,
+     * isolating the caller from a throwing listener the way a
+     * fire-and-forget license check must — a buggy subscriber must never
+     * turn into an exception out of {@link #checkLicense}. Mirrors Node's
+     * {@code LicenseManager#notifyLicenseStateChange} (FINDING-023).
+     */
+    private void notifyLicenseStateChange() {
+        if (onLicenseStateChange == null) {
+            return;
+        }
+        try {
+            onLicenseStateChange.accept(getLicenseState());
+        } catch (RuntimeException e) {
+            log("warn", "onLicenseStateChange callback threw: " + (e.getMessage() != null ? e.getMessage() : "Unknown error"));
         }
     }
 

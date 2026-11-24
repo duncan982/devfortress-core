@@ -295,6 +295,21 @@ export class TierGate {
   }
 
   /**
+   * Re-point this gate at a different tier's capability matrix, in place.
+   *
+   * Used by the SDK to re-sync TierGate from the live license-check result
+   * (see DevFortress's `syncTierGateFromLicense`) without losing in-flight
+   * usage counters — daily/monthly event counts and their reset boundaries
+   * carry over unchanged; only `tier` and `capabilities` are replaced. A
+   * no-op if `newTier` is already the current tier.
+   */
+  updateTier(newTier: SubscriptionTier): void {
+    if (newTier === this.tier) return;
+    this.tier = newTier;
+    this.capabilities = { ...TIER_CAPABILITIES[newTier] };
+  }
+
+  /**
    * Validate a blocking action against tier permissions.
    * Returns an error message if not allowed, null if allowed.
    */

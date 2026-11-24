@@ -99,3 +99,58 @@ def test_has_feature_reflects_capability_values(tier):
     gate = TierGate(tier)
     assert gate.has_feature("can_observe") is True
     assert gate.has_feature("allowed_modes") is True  # non-empty list
+
+
+# ── update_tier (FINDING-023: live license-check re-sync) ───────────
+
+
+def test_update_tier_swaps_tier_and_capabilities():
+    gate = TierGate("starter")
+    assert gate.can_block() is False
+
+    gate.update_tier("pro")
+
+    assert gate.get_tier() == "pro"
+    assert gate.can_block() is True
+    assert gate.capabilities == TierGate("pro").capabilities
+
+
+def test_update_tier_is_noop_when_tier_unchanged():
+    gate = TierGate("pro")
+    gate.record_event()
+    gate.record_monthly_event()
+
+    gate.update_tier("pro")
+
+    assert gate.get_tier() == "pro"
+    assert gate.check_event_limit()["remaining"] == gate.capabilities.max_events_per_day - 1
+
+
+def test_update_tier_preserves_inflight_usage_counters():
+    gate = TierGate("starter")
+    gate.record_event()
+    gate.record_event()
+    gate.record_monthly_event()
+
+    gate.update_tier("team")
+
+    assert gate.get_tier() == "team"
+    # Team's max_events_per_day is 0 (unlimited), so check_event_limit() no
+    # longer reflects the counter directly, but the monthly counter/quota —
+    # which Team still enforces (100K/mo) — must still show the 1
+    # pre-recorded event, not a reset-to-zero count.
+    assert gate.get_monthly_usage()["used"] == 1
+
+
+def test_update_tier_downgrade_then_upgrade_keeps_counters():
+    gate = TierGate("enterprise")
+    gate.record_monthly_event()
+
+    gate.update_tier("starter")
+    assert gate.get_tier() == "starter"
+    assert gate.can_block() is False
+
+    gate.update_tier("enterprise")
+    assert gate.get_tier() == "enterprise"
+    assert gate.can_block() is True
+    assert gate.get_monthly_usage()["used"] == 1

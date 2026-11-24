@@ -296,6 +296,102 @@ final class TierGate
     }
 
     /**
+     * Re-point this gate at a different tier's capability matrix, in place —
+     * FINDING-023's fix. Daily/monthly usage counters and their reset-boundary
+     * timestamps carry over unchanged; only `tier` and `capabilities` are
+     * replaced. A no-op if `$newTier` is already the current tier.
+     *
+     * Mirrors tier-gate.ts's `updateTier()`, with one PHP-specific addition:
+     * an unrecognized tier string is ignored (keeps the last-known-good tier)
+     * rather than corrupting `$capabilities` or throwing — Node's TS type
+     * system (`SubscriptionTier` union) makes that case unreachable at
+     * compile time, but PHP's `string` parameter has no such guarantee, and
+     * this method is reachable from a license-check response body, which is
+     * untrusted server input, not caller-constructed config like the
+     * constructor's `$tier`.
+     *
+     * Used to re-sync this gate from a live license-check result — see
+     * {@see syncFromLicenseState()} — without losing in-flight usage state.
+     */
+    public function updateTier(string $newTier): void
+    {
+        if ($newTier === $this->tier) {
+            return;
+        }
+        if (!isset(self::TIER_CAPABILITIES[$newTier])) {
+            return;
+        }
+        $this->tier = $newTier;
+        $this->capabilities = self::TIER_CAPABILITIES[$newTier];
+    }
+
+    /**
+     * Compute the tier this gate should present given a license-check result
+     * and the deploy-time static tier (the value the host originally
+     * constructed this gate with — the least-privilege fallback to fail
+     * closed to):
+     *
+     *   - No successful check has EVER completed (`lastCheckedAt` is 0/unset)
+     *     -> the static tier (no live signal to trust yet).
+     *   - `degraded` is true (grace period expired since the last success, OR
+     *     an explicit 402/403 rejection) -> the static tier (fail CLOSED;
+     *     never keep granting a stale cached tier indefinitely).
+     *   - Otherwise (a check has succeeded and the state is not degraded)
+     *     -> the live-validated `tier`, trusted even if it is an upgrade or a
+     *     downgrade from the static value.
+     *
+     * Pure function (no side effects) so it can be unit-tested and reused
+     * independent of any particular TierGate instance.
+     *
+     * @param array{valid?: bool, tier?: string, lastCheckedAt?: int, consecutiveFailures?: int, degraded?: bool, degradationReason?: ?string} $licenseState LicenseManager::getLicenseState() / checkLicense()'s return value.
+     */
+    public static function computeEffectiveTier(array $licenseState, string $staticTier): string
+    {
+        $lastCheckedAt = $licenseState['lastCheckedAt'] ?? 0;
+        $degraded = $licenseState['degraded'] ?? false;
+        if ($lastCheckedAt === 0 || $degraded) {
+            return $staticTier;
+        }
+        $tier = $licenseState['tier'] ?? null;
+
+        return is_string($tier) && $tier !== '' ? $tier : $staticTier;
+    }
+
+    /**
+     * Re-sync this gate from a license-check result — FINDING-023's fix.
+     * Computes the effective tier (see {@see computeEffectiveTier()}) and,
+     * if it differs from the current tier, re-points this gate at it via
+     * {@see updateTier()} (a no-op otherwise).
+     *
+     * Mirrors Node's `DevFortress::syncTierGateFromLicense` private method.
+     * This PHP SDK has no single "main" class that owns both a TierGate and
+     * a LicenseManager the way Node's `devfortress.ts` does (the Python port
+     * has the same shape) — TierGate and LicenseManager are standalone,
+     * host-wired components here. A host wires this method in as
+     * LicenseManager's post-check callback:
+     *
+     *   $gate = new TierGate($staticTier);
+     *   $license = new LicenseManager(
+     *       $apiKey,
+     *       $endpoint,
+     *       onLicenseStateChange: fn (array $state) => $gate->syncFromLicenseState($state, $staticTier),
+     *   );
+     *
+     * OUT OF SCOPE (by design, not an oversight): this does not re-resolve
+     * the SDK's closed-loop mode (external/internal/hybrid) or re-provision
+     * any internal/hybrid engine instance — those stay fixed from
+     * construction. A tier upgrade that would newly unlock internal/hybrid
+     * mode will not get it without a restart; that is a known, accepted
+     * limitation of this fix, not a bug for this method to also solve.
+     *
+     * @param array{valid?: bool, tier?: string, lastCheckedAt?: int, consecutiveFailures?: int, degraded?: bool, degradationReason?: ?string} $licenseState
+     */
+    public function syncFromLicenseState(array $licenseState, string $staticTier): void
+    {
+        $this->updateTier(self::computeEffectiveTier($licenseState, $staticTier));
+    }
+
+    /**
      * Validate a blocking action against tier permissions.
      * Returns an error message if not allowed, null if allowed.
      */

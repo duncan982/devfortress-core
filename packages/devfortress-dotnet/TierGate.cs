@@ -192,8 +192,11 @@ public sealed class TierGate
             PlatformAlerts: true, SharedState: true, ComplianceEvidence: true),
     };
 
-    private readonly SubscriptionTier _tier;
-    private readonly TierCapabilities _capabilities;
+    // Mutable (FINDING-023): re-pointed in place by UpdateTier() when the SDK's live
+    // license-check result diverges from whatever tier this gate currently enforces. Everything
+    // else below them (usage counters, reset timestamps) is unaffected by a tier change.
+    private SubscriptionTier _tier;
+    private TierCapabilities _capabilities;
     private readonly bool _hybridAddonEnabled;
     private long _dailyEventCount;
     private long _dailyResetTime;
@@ -297,6 +300,30 @@ public sealed class TierGate
 
     /// <summary>Gets the current tier.</summary>
     public SubscriptionTier GetTier() => _tier;
+
+    /// <summary>
+    /// FINDING-023 fix: re-points this gate at a different tier's capability matrix, in place —
+    /// WITHOUT resetting any in-flight usage counters. <c>_dailyEventCount</c>,
+    /// <c>_dailyResetTime</c>, <c>_monthlyEventCount</c> and <c>_monthlyResetTime</c> all carry
+    /// over unchanged; only <see cref="GetTier"/> and <see cref="GetCapabilities"/> change. A
+    /// no-op if <paramref name="newTier"/> already equals the current tier. Mirrors
+    /// tier-gate.ts's <c>updateTier()</c>.
+    /// </summary>
+    /// <remarks>
+    /// This only swaps the capability matrix this gate enforces. It intentionally does NOT
+    /// re-resolve the SDK's closed-loop mode (external/internal/hybrid) and does NOT
+    /// re-provision any internal/hybrid engine instance — those stay fixed from construction.
+    /// A tier upgrade that would newly unlock internal/hybrid mode will not get it without a
+    /// restart; that is FINDING-023's accepted, documented limitation, not something
+    /// <see cref="UpdateTier"/> also tries to solve. See <c>TierGateLicenseSync</c> for the
+    /// caller-side logic that decides when/whether to call this from a live license check.
+    /// </remarks>
+    public void UpdateTier(SubscriptionTier newTier)
+    {
+        if (newTier == _tier) return;
+        _tier = newTier;
+        _capabilities = Matrix[newTier];
+    }
 
     /// <summary>Validates a blocking action against tier permissions. Returns an error message if not allowed, null if allowed.</summary>
     public string? ValidateBlockAction(string action)

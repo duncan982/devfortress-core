@@ -4,7 +4,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Description>DevFortress event client (external mode): request signing, classifier, webhook verification. No runtime dependencies beyond the BCL.</Description>
     <Authors>Duncan Ndungu Ndegwa</Authors>
     <PackageId>DevFortress.Sdk</PackageId>

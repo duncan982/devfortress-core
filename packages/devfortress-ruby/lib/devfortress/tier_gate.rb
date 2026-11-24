@@ -18,6 +18,11 @@ module DevFortress
   # Mirrors packages/devfortress-sdk/src/tier-gate.ts. Depends on
   # LicenseManager resolving the active subscription tier from the
   # platform (see LicenseManager#license_state.tier).
+  #
+  # FINDING-023: the tier passed to .new is only a deploy-time starting
+  # point — it must be kept in sync with the live license-check result for
+  # an upgrade/downgrade to actually change gated behavior. See
+  # #update_tier and #sync_from_license_state below.
   class TierGate
     TierGateSnapshot = Struct.new(
       :tier, :hybrid_addon_enabled, :daily_event_count, :daily_reset_time,
@@ -168,6 +173,65 @@ module DevFortress
       end
 
       nil
+    end
+
+    # FINDING-023 fix: re-points this gate at a different tier's capability
+    # matrix, in place, WITHOUT resetting in-flight usage counters —
+    # daily/monthly event counts and their reset-boundary timestamps carry
+    # over unchanged; only `tier` and `capabilities` are replaced. A no-op
+    # if new_tier already equals the current tier. Mirrors tier-gate.ts's
+    # updateTier().
+    #
+    # Used to re-sync this gate from a live license-check result (see
+    # #sync_from_license_state below) so a tier upgrade/downgrade takes
+    # effect without restarting the host process.
+    def update_tier(new_tier)
+      return if new_tier == @tier
+      raise ArgumentError, "DevFortress: unknown subscription tier #{new_tier.inspect}" unless TIER_CAPABILITIES.key?(new_tier)
+
+      @tier = new_tier
+      @capabilities = TIER_CAPABILITIES.fetch(new_tier).dup
+    end
+
+    # FINDING-023 fix: syncs this gate's effective tier from a
+    # LicenseManager::LicenseState (see LicenseManager#license_state),
+    # mirroring devfortress.ts's private `syncTierGateFromLicense`. Intended
+    # to be wired as LicenseManager's `on_license_state_change` callback by
+    # whichever object owns both instances — see tier_gate.rb/license_manager.rb
+    # module comments for why that owner is the integrating application in
+    # this port today, not an SDK-internal orchestrator class.
+    #
+    # +static_tier+ is the deploy-time config value (default "starter") to
+    # fail closed to.
+    #
+    # - No successful check has EVER completed (state.last_checked_at is
+    #   zero) -> use static_tier (no live signal yet, nothing to trust).
+    # - state.degraded -> use static_tier (fail CLOSED: either the grace
+    #   period expired since the last success, or the platform explicitly
+    #   rejected the license — never keep granting a stale cached tier
+    #   indefinitely).
+    # - Otherwise (a check has succeeded and state is not degraded) -> use
+    #   the live-validated state.tier, trusted even if it's an upgrade or a
+    #   downgrade from static_tier.
+    #
+    # OUT OF SCOPE (by design, not a bug to also fix here): does not touch
+    # closed-loop mode (external/internal/hybrid) and does not re-provision
+    # any internal/hybrid engine instance — those stay fixed from
+    # construction. A tier upgrade that would newly need internal/hybrid
+    # mode won't get it without a restart.
+    #
+    # Returns the effective tier that was applied (whether or not it
+    # changed anything).
+    def sync_from_license_state(state, static_tier:)
+      effective_tier =
+        if state.last_checked_at.zero? || state.degraded
+          static_tier
+        else
+          state.tier
+        end
+
+      update_tier(effective_tier)
+      effective_tier
     end
 
     # Resets daily/monthly counters — test-only, mirrors the Node source's

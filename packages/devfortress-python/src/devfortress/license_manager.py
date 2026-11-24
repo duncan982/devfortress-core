@@ -24,7 +24,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 from urllib.parse import urlsplit
 
 import requests
@@ -93,6 +93,7 @@ class LicenseManager:
         debug: bool = False,
         timeout: float = LICENSE_CHECK_TIMEOUT_SECONDS,
         session: Optional[requests.Session] = None,
+        on_license_state_change: Optional[Callable[[LicenseState], None]] = None,
     ):
         if not api_key:
             raise ValueError("LicenseManager: api_key is required")
@@ -108,6 +109,13 @@ class LicenseManager:
         self.debug = debug
         self.timeout = timeout
         self._session = session or requests.Session()
+        # FINDING-023: invoked after every check_license() resolution
+        # (success, explicit 402/403 rejection, or a transient failure) with
+        # the finalized LicenseState — e.g. wired to re-sync a TierGate's
+        # effective tier (see tier_gate.sync_tier_gate_from_license). Never
+        # allowed to propagate out of check_license(); see
+        # _notify_license_state_change.
+        self.on_license_state_change = on_license_state_change
 
         self._license_state = LicenseState()
         self._model_state = ModelState(last_synced_at=time.time())  # assume fresh on init
@@ -160,6 +168,7 @@ class LicenseManager:
             response = self._session.post(url, data=body, headers=headers, timeout=self.timeout)
         except requests.RequestException as exc:
             self._handle_check_failure(str(exc))
+            self._notify_license_state_change()
             return self.get_license_state()
 
         if response.status_code == 200:
@@ -199,7 +208,21 @@ class LicenseManager:
             # Server error (or any other non-2xx) — treat as transient failure
             self._handle_check_failure(f"HTTP {response.status_code}")
 
+        self._notify_license_state_change()
         return self.get_license_state()
+
+    def _notify_license_state_change(self) -> None:
+        """Invoke the configured ``on_license_state_change`` callback, if
+        any, isolating the caller from a throwing callback — a buggy
+        subscriber must never turn ``check_license()`` (a fire-and-forget
+        call on the background timer) into an unhandled exception.
+        """
+        if self.on_license_state_change is None:
+            return
+        try:
+            self.on_license_state_change(self.get_license_state())
+        except Exception as exc:  # noqa: BLE001 - must never propagate
+            self._log("warn", f"on_license_state_change callback raised: {exc}")
 
     def _handle_check_failure(self, reason: str) -> None:
         self._license_state.consecutive_failures += 1

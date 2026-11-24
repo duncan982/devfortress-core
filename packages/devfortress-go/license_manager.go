@@ -101,6 +101,14 @@ type LicenseManagerConfig struct {
 	// silent-failure bug class TODO 321 fixed on the platform side; hosts
 	// should always supply one in production.
 	Logger Logger
+	// OnStateChange, if set, is called after EVERY CheckLicense resolution
+	// — a successful check, an explicit 402/403 rejection, or a transient
+	// failure alike — with the finalized LicenseState (FINDING-023). It is
+	// never allowed to escape CheckLicense: a panic inside it is recovered
+	// and logged as a warning, exactly like a fire-and-forget check must
+	// behave. Typically wired to keep a TierGate in sync with the live,
+	// server-confirmed tier; see SyncTierGateFromLicense.
+	OnStateChange func(LicenseState)
 }
 
 // LicenseManager resolves and maintains the SDK's license/tier state
@@ -124,6 +132,7 @@ type LicenseManager struct {
 	signer          *Signer
 	transport       Transport
 	logger          Logger
+	onStateChange   func(LicenseState)
 
 	mu           sync.Mutex
 	licenseState LicenseState
@@ -175,6 +184,7 @@ func NewLicenseManager(cfg LicenseManagerConfig) (*LicenseManager, error) {
 		signer:          signer,
 		transport:       transport,
 		logger:          cfg.Logger,
+		onStateChange:   cfg.OnStateChange,
 		licenseState:    LicenseState{Tier: TierStarter},
 		modelState:      ModelState{LastSyncedAt: now, ModelVersion: "embedded-v1"},
 		stopCh:          make(chan struct{}),
@@ -243,20 +253,20 @@ func (l *LicenseManager) CheckLicense(ctx context.Context) LicenseState {
 	})
 	if err != nil {
 		l.handleCheckFailure(fmt.Sprintf("could not encode request: %v", err))
-		return l.GetLicenseState()
+		return l.resolveAndNotify()
 	}
 
 	url := l.endpoint + "/api/sdk/license-check"
 	headers, err := l.sign(url, body)
 	if err != nil {
 		l.handleCheckFailure(fmt.Sprintf("could not sign request: %v", err))
-		return l.GetLicenseState()
+		return l.resolveAndNotify()
 	}
 
 	resp, err := l.safeSend(ctx, url, headers, body)
 	if err != nil {
 		l.handleCheckFailure(err.Error())
-		return l.GetLicenseState()
+		return l.resolveAndNotify()
 	}
 
 	switch {
@@ -268,7 +278,96 @@ func (l *LicenseManager) CheckLicense(ctx context.Context) LicenseState {
 		l.handleCheckFailure(fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 
-	return l.GetLicenseState()
+	return l.resolveAndNotify()
+}
+
+// resolveAndNotify returns the current license state and, on every
+// CheckLicense resolution — success, explicit rejection, or a transient
+// failure alike — invokes the configured OnStateChange hook with it
+// (FINDING-023).
+func (l *LicenseManager) resolveAndNotify() LicenseState {
+	state := l.GetLicenseState()
+	l.notifyStateChange(state)
+	return state
+}
+
+// notifyStateChange invokes the configured OnStateChange hook, if any,
+// recovering a panic (and logging it as a warning) so a buggy subscriber
+// can never propagate out of a fire-and-forget license check — exactly
+// like a panicking Transport or Logger elsewhere in this type.
+func (l *LicenseManager) notifyStateChange(state LicenseState) {
+	if l.onStateChange == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			l.log("warn", fmt.Sprintf("OnStateChange callback panicked: %v", r))
+		}
+	}()
+	l.onStateChange(state)
+}
+
+// ── FINDING-023: TierGate live sync ─────────────────────────────────────
+//
+// The bug: TierGate's effective tier used to be seeded once, at
+// construction, from a static deploy-time config value — and never updated
+// afterward, even though LicenseManager's own license-check already
+// discovers the real, live tier on every successful check. A customer who
+// upgraded their subscription didn't actually get upgraded tier-gated
+// behavior unless the integrating application also updated its SDK init
+// config to match, which most integrations never did.
+//
+// SyncTierGateFromLicense computes TierGate's effective tier from a
+// LicenseManager state update and applies it via TierGate.UpdateTier if it
+// changed, returning whether it did.
+//
+// Unlike the Node, Java, PHP, Python, Ruby and .NET ports, this Go SDK has
+// no single composing struct that owns both a TierGate and a
+// LicenseManager together (Client, TierGate, LicenseManager and
+// TelemetryManager are independent, separately-constructed components
+// here) — so there is no "SDK main struct method" to wire this into.
+// Instead this is exposed as a free function, wired by the caller into
+// LicenseManagerConfig.OnStateChange:
+//
+//	staticTier := TierStarter
+//	gate := NewTierGate(staticTier, nil)
+//	lm, _ := NewLicenseManager(LicenseManagerConfig{
+//		APIKey:   apiKey,
+//		Endpoint: endpoint,
+//		OnStateChange: func(state LicenseState) {
+//			SyncTierGateFromLicense(gate, staticTier, state)
+//		},
+//	})
+//
+// Decision rule (identical across every language port of this fix):
+//
+//   - No check has ever succeeded yet (state.LastCheckedAt == 0): use
+//     staticTier — there is no live signal yet to trust.
+//   - state.Degraded (the grace period has elapsed since the last success,
+//     or the platform explicitly rejected the license with 402/403): fail
+//     CLOSED to staticTier rather than keep granting a possibly-stale
+//     cached tier indefinitely.
+//   - Otherwise (a check has succeeded and the state is not degraded,
+//     including a transient failure still within the grace period): use
+//     state.Tier — the live-validated tier, trusted even if it's an
+//     upgrade OR a downgrade from staticTier.
+//
+// OUT OF SCOPE, by design, not an oversight: this never re-resolves a
+// Client's closed-loop mode (external/internal/hybrid) and never
+// re-provisions its InternalClosedLoopEngine or PlatformCircuitBreaker —
+// those stay fixed from construction. A tier upgrade that would newly
+// justify internal/hybrid mode won't get it without a restart; that is a
+// known, accepted limitation of this fix, not a bug to also solve here.
+func SyncTierGateFromLicense(gate *TierGate, staticTier SubscriptionTier, state LicenseState) bool {
+	effectiveTier := staticTier
+	if state.LastCheckedAt != 0 && !state.Degraded {
+		effectiveTier = state.Tier
+	}
+	if effectiveTier == gate.GetTier() {
+		return false
+	}
+	gate.UpdateTier(effectiveTier)
+	return true
 }
 
 func (l *LicenseManager) handleCheckSuccess(rawBody []byte) {
